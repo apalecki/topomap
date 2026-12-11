@@ -1,0 +1,8 @@
+# ignore everything
+*
+
+# except these
+!.gitignore
+!topomap.py
+!requirements.txt
+!README.md
