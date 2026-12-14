@@ -1234,6 +1234,24 @@ def send_paged(conn, cmd, timeout):
     return "\n".join(lines)
 
 
+def _read_quiet(conn, cmd, limit, quiet=2.0):
+    conn.write_channel(cmd + "\n")
+    buf, start = "", time.time()
+    last = start
+    while time.time() - start < limit:
+        chunk = conn.read_channel()
+        if chunk:
+            buf += chunk
+            last = time.time()
+            if _MORE_RE.search(buf[-200:]):
+                break
+        elif buf and time.time() - last > quiet:
+            break
+        else:
+            time.sleep(0.1)
+    return _ANSI_RE.sub("", buf)
+
+
 # ssh handler
 class Collector:
     def __init__(self, creds, out_dir, timeout=20, cmd_timeout=120, verbose=False, debug=False):
@@ -1278,7 +1296,7 @@ class Collector:
         try:
             text = ""
             for cmd in ("show version",) + tuple(extra):
-                text += conn.send_command_timing(cmd, read_timeout=20, last_read=2.0)
+                text += _read_quiet(conn, cmd, 20)
                 conn.write_channel(" q\n")
                 plat = detect_platform(text)
                 if plat:
