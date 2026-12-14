@@ -27,7 +27,7 @@ Run it from a machine that can SSH to the switch management IPs.
 ## Run
 
 ```
-python topomap.py 10.0.0.1 -u netadmin
+python topomap.py x.x.x.x -u netadmin
 ```
 Note: after -u , you would have your own login such as "-u topomap" etc;.
 
@@ -35,8 +35,8 @@ You'll be prompted for the password (it can't be passed by environment variable 
 
 | Option | What it does |
 |---|---|
-| `--include 10.0.0.0/16` | only crawl neighbors whose mgmt IP is in this range (repeatable) - **Highly recommended** |
-| `--exclude 10.9.0.0/24` | never crawl this range |
+| `--include x.x.x.x/x` | only crawl neighbors whose mgmt IP is in this range (repeatable) - **Highly recommended** |
+| `--exclude x.x.x.x/x` | never crawl this range |
 | `--alt-username admin2` | second login to try if the first is rejected (e.g. Ruckus/Extreme use different accounts) |
 | `--enable` | prompt for an enable secret |
 | `--max-depth 3` | stop N hops from the seed (good for a first test run) |
@@ -70,7 +70,7 @@ hosts show up as small endpoint dots (toggle "endpoints" in the map).
     dashed "VCS fabric" outline, and each link is attached to the member that owns the port
     (`Te 5/0/9` -> rbridge 5). The fabric is managed through one IP, so only the principal is logged
     into. Lines between members come from `show fabric isl` (purple). Findings on a vLAG that spans
-    members are reported once, e.g. "CRM-DST-1 + CRM-DST-2 Po18". Use `--merge-vcs` for one box.
+    members are reported once, e.g. "NetworkSwitch-1 + NetWorkSwitch-2 Po18". Use `--merge-vcs` for one box.
   - **VLAN picker**: highlights where a VLAN is carried, where it's STP-blocked, and its root bridge.
 - `topology.drawio`: open at diagrams.net or in draw.io desktop. Can be exported to Visio (.vsdx).
 - `devices.csv`, `links.csv` (one row per physical link), `issues.csv`, `topology.json`
@@ -79,7 +79,7 @@ hosts show up as small endpoint dots (toggle "endpoints" in the map).
 ## Rebuild without logging in again
 
 ```
-python topomap.py --from-raw topomap-20261207-1030/raw 10.0.0.1
+python topomap.py --from-raw topomap-20261207-1030/raw x.x.x.x
 ```
 
 (The trailing IP is optional. It marks which switch to draw at the top.)
