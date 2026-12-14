@@ -44,6 +44,13 @@ You'll be prompted for the password (it can't be passed by environment variable 
 | `--seed-type cisco_ios` | skip auto-detection for the seed |
 | `--layout stack` | start the HTML map in Stack view instead of Web view (it can be switched in the page) |
 | `--merge-vcs` | draw an Extreme VDX VCS fabric as one box instead of one box per member switch |
+| `--cmd-timeout 300` | seconds to wait for each command's output (default 120) |
+| `--debug` | save each SSH session's transcript to `debug/<ip>.log` in the output folder (passwords are masked) |
+
+On Extreme VDX, a login that isn't allowed to run `terminal length 0` (e.g. a restricted read-only
+role) still works: the tool answers the `--More--` prompts itself. If a command times out, the tool
+reconnects and tries it once more. A command that still fails is
+listed as an error in `issues.csv` and the map, so an incomplete run doesn't look complete.
 
 Only devices that advertise themselves as switches (bridge capability) are crawled. Phones, APs and
 hosts show up as small endpoint dots (toggle "endpoints" in the map).

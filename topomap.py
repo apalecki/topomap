@@ -12,13 +12,14 @@ import getpass
 import html as htmlmod
 import ipaddress
 import json
+import logging
 import os
 import re
 import sys
 import threading
 import time
 from collections import defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 # settings
 TOOL_VERSION = "1.0"
@@ -34,7 +35,7 @@ COMMANDS = {
         ("lag", "show etherchannel summary"),
         ("vlan", "show vlan brief"),
         ("stp_root", "show spanning-tree root"),
-        ("stp_blocked", "show spanning-tree blockedports"),
+        ("stp_blocked", ["show spanning-tree blockedports", "show spanning-tree"]),
         ("desc", "show interfaces description"),
     ],
     "cisco_nxos": [
@@ -46,7 +47,7 @@ COMMANDS = {
         ("lag", "show port-channel summary"),
         ("vlan", "show vlan brief"),
         ("stp_root", "show spanning-tree root"),
-        ("stp_blocked", "show spanning-tree blockedports"),
+        ("stp_blocked", ["show spanning-tree blockedports", "show spanning-tree"]),
         ("vpc", "show vpc brief"),
         ("desc", "show interface description"),
     ],
@@ -94,6 +95,8 @@ COMMANDS = {
 COMMANDS["extreme_slx"] = COMMANDS["extreme_nos"]
 SUPPORTED = set(COMMANDS)
 NOS_LIKE = ("extreme_nos", "extreme_slx")
+PAGING_CMD = {"extreme_nos": "terminal length 0", "extreme_slx": "terminal length 0",
+              "ruckus_fastiron": "skip-page-display"}
 VENDOR = {"cisco_ios": "cisco", "cisco_nxos": "cisco", "ruckus_fastiron": "ruckus",
           "extreme_exos": "extreme", "extreme_vsp": "extreme",
           "extreme_nos": "extreme", "extreme_slx": "extreme"}
@@ -597,6 +600,8 @@ def parse_stp_root_cisco(text, plat):
 
 
 def parse_stp_blocked_cisco(text, plat):
+    if not re.search(r"Blocked Interfaces List", text or "") and re.search(r"(?m)^\S+\s+\w+\s+(BLK|FWD|LRN|LIS|BKN)\b", text or ""):
+        return parse_stp_full_cisco(text, plat)
     res, last = defaultdict(set), None
     for line in (text or "").splitlines():
         m = re.match(r"^\s*(?:VLAN|MST)0*(\d+)\s+(.*)$", line, re.I)
@@ -611,6 +616,19 @@ def parse_stp_blocked_cisco(text, plat):
         for p in re.split(r"[,\s]+", ifs.strip()):
             if p and re.match(r"[A-Za-z]", p):
                 res[canon_if(p, plat)].add(last)
+    return dict(res)
+
+
+def parse_stp_full_cisco(text, plat):
+    res, cur = defaultdict(set), None
+    for line in (text or "").splitlines():
+        m = re.match(r"^(?:VLAN|MST)0*(\d+)\s*$", line.strip(), re.I)
+        if m:
+            cur = int(m.group(1))
+            continue
+        m = re.match(r"^(\S+)\s+\w+\s+(BLK|BKN)\b", line)
+        if m and cur is not None and re.match(r"[A-Za-z]", m.group(1)):
+            res[canon_if(m.group(1), plat)].add(cur)
     return dict(res)
 
 
@@ -1033,7 +1051,14 @@ def build_device(meta, raw):
         dev["name"] = display_name(dev["name_hint"]) or ip
         dev["key"] = host_key(dev["name"])
         return dev
-    raw = {k: ("" if INVALID_RE.search((v or "")[:400]) else v) for k, v in raw.items()}
+    dev["cmd_errors"] = []
+    for k, v in raw.items():
+        if (v or "").startswith("% topomap: command failed"):
+            detail = " ".join(ln.strip() for ln in v.splitlines() if ln.strip())[len("% topomap: command failed:"):]
+            detail = re.sub(r"\s*Things you might try.*$", "", detail).strip(" :")
+            dev["cmd_errors"].append((k, f"'{k}' command failed ({detail[:160] or 'no details'})"))
+    raw = {k: ("" if INVALID_RE.search((v or "")[:400]) or (v or "").startswith("% topomap: command failed")
+               else v) for k, v in raw.items()}
     v = parse_version(raw.get("version", ""), plat)
     if plat == "extreme_exos" and raw.get("serial"):
         v["serial"] = first(r"(?m)^Switch\s*:\s*\S+\s+(\S+)", raw["serial"]) or first(r"(?m)^Slot-1\s*:\s*\S+\s+(\S+)", raw["serial"])
@@ -1174,10 +1199,46 @@ def port_l2(dev, ifn):
     return r
 
 
+# pager handler
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_MORE_RE = re.compile(r"--More--, next page: Space, next line: Return key, quit: Control-c|-+\s*More\s*-+|--More--")
+
+
+def send_paged(conn, cmd, timeout):
+    prompt_re = re.compile(r"(?m)^" + re.escape(conn.base_prompt) + r"[#>]\s*$")
+    conn.clear_buffer()
+    conn.write_channel(cmd + conn.RETURN)
+    buf, end = "", time.time() + timeout
+    while True:
+        chunk = conn.read_channel()
+        if chunk:
+            buf += _ANSI_RE.sub("", chunk)
+            if _MORE_RE.search(buf[-200:]):
+                buf = _MORE_RE.sub("", buf)
+                conn.write_channel(" ")
+                end = time.time() + timeout
+                continue
+            if prompt_re.search(buf[-300:]):
+                break
+        elif time.time() > end:
+            raise TimeoutError(f"no prompt after {timeout}s (paged read)")
+        else:
+            time.sleep(0.05)
+    buf = re.sub(r"(?:\x08 \x08)+", "", buf)
+    buf = re.sub(r"\x08+ *\x08*", "", buf.replace("\r", ""))
+    lines = buf.split("\n")
+    if lines and cmd.strip() in lines[0]:
+        lines = lines[1:]
+    while lines and (not lines[-1].strip() or prompt_re.match(lines[-1])):
+        lines.pop()
+    return "\n".join(lines)
+
+
 # ssh handler
 class Collector:
-    def __init__(self, creds, out_dir, timeout=20, cmd_timeout=120, verbose=False):
+    def __init__(self, creds, out_dir, timeout=20, cmd_timeout=120, verbose=False, debug=False):
         self.creds, self.out_dir, self.timeout, self.cmd_timeout, self.verbose = creds, out_dir, timeout, cmd_timeout, verbose
+        self.debug = debug
         self.lock = threading.Lock()
 
     def log(self, msg):
@@ -1186,6 +1247,13 @@ class Collector:
 
     def _detect(self, ip, user, pw):
         from netmiko import ConnectHandler, SSHDetect
+        try:
+            plat = self._quick_detect(ip, user, pw)
+            if plat:
+                return plat
+        except Exception as e:
+            if "auth" in type(e).__name__.lower():
+                raise
         try:
             guess = SSHDetect(device_type="autodetect", host=ip, username=user, password=pw,
                               conn_timeout=self.timeout, auth_timeout=self.timeout).autodetect()
@@ -1201,11 +1269,15 @@ class Collector:
         except Exception as e:
             if "auth" in type(e).__name__.lower():
                 raise
+        return self._quick_detect(ip, user, pw, extra=("show sys-info",))
+
+    def _quick_detect(self, ip, user, pw, extra=()):
+        from netmiko import ConnectHandler
         conn = ConnectHandler(device_type="terminal_server", host=ip, username=user, password=pw,
                               conn_timeout=self.timeout, auth_timeout=self.timeout)
         try:
             text = ""
-            for cmd in ("show version", "show sys-info"):
+            for cmd in ("show version",) + tuple(extra):
                 text += conn.send_command_timing(cmd, read_timeout=20, last_read=2.0)
                 conn.write_channel(" q\n")
                 plat = detect_platform(text)
@@ -1231,8 +1303,59 @@ class Collector:
                     break
                 meta["platform"] = plat_hint = plat
                 t = self.timeout * (1 + timeouts)
-                conn = ConnectHandler(device_type=plat, host=ip, username=user, password=pw, secret=secret or "",
-                                      conn_timeout=t, auth_timeout=t, banner_timeout=t, fast_cli=False)
+                extra = {}
+                if self.debug:
+                    os.makedirs(os.path.join(self.out_dir, "debug"), exist_ok=True)
+                    extra = {"session_log": os.path.join(self.out_dir, "debug", f"{ip}.log"),
+                             "session_log_file_mode": "append"}
+
+                def connect():
+                    return ConnectHandler(device_type=plat, host=ip, username=user, password=pw, secret=secret or "",
+                                          conn_timeout=t, auth_timeout=t, banner_timeout=t, fast_cli=False, **extra)
+
+                paged = False
+
+                def check_paging():
+                    nonlocal paged
+                    if plat not in PAGING_CMD:
+                        return
+                    try:
+                        r = conn.send_command(PAGING_CMD[plat], read_timeout=30)
+                    except Exception:
+                        r = "syntax error"
+                    if INVALID_RE.search(r) or "unknown argument" in r:
+                        if not paged:
+                            self.log(f"  .. {name_hint or ip} ({ip}): this login can't turn off paging, "
+                                     f"answering --More-- prompts instead")
+                        paged = True
+
+                def send(cmd):
+                    if paged:
+                        return send_paged(conn, cmd, self.cmd_timeout)
+                    return conn.send_command(cmd, read_timeout=self.cmd_timeout)
+
+                def run(cmd):
+                    nonlocal conn
+                    try:
+                        return send(cmd)
+                    except Exception as e:
+                        first_err = e
+                    self.log(f"  .. {name_hint or ip} ({ip}): '{cmd}' failed, reconnecting and retrying once")
+                    try:
+                        conn.disconnect()
+                    except Exception:
+                        pass
+                    try:
+                        conn = connect()
+                        check_paging()
+                        return send(cmd)
+                    except Exception as e:
+                        err = " ".join(ln.strip() for ln in str(e or first_err).splitlines() if ln.strip())
+                        self.log(f"  !! {name_hint or ip} ({ip}): '{cmd}' failed again: {err[:120]}")
+                        return f"% topomap: command failed: {cmd}: {type(e).__name__}: {err[:300]}"
+
+                conn = connect()
+                check_paging()
                 try:
                     try:
                         if secret and not conn.check_enable_mode():
@@ -1243,10 +1366,7 @@ class Collector:
                     meta["hostname"] = prompt_to_host(meta["prompt"])
                     for key, cmds in COMMANDS[plat]:
                         for cmd in ([cmds] if isinstance(cmds, str) else cmds):
-                            try:
-                                out = conn.send_command(cmd, read_timeout=self.cmd_timeout)
-                            except Exception as e:
-                                out = f"% topomap: command failed: {e}"
+                            out = run(cmd)
                             raw[key] = out
                             if not INVALID_RE.search(out[:400]):
                                 break
@@ -1256,11 +1376,7 @@ class Collector:
                         for rb in rbs:
                             if rb in have:
                                 continue
-                            try:
-                                out = conn.send_command(f"show fabric isl rbridge-id {rb}",
-                                                        read_timeout=self.cmd_timeout)
-                            except Exception as e:
-                                out = f"% topomap: command failed: {e}"
+                            out = run(f"show fabric isl rbridge-id {rb}")
                             if not INVALID_RE.search(out[:400]):
                                 raw["isl"] = (raw.get("isl") or "") + "\n" + out
                 finally:
@@ -1332,56 +1448,61 @@ def crawl(args, collector):
     include = [ipaddress.ip_network(c, strict=False) for c in args.include]
     exclude = [ipaddress.ip_network(c, strict=False) for c in args.exclude]
     seed_type = None if args.seed_type == "auto" else args.seed_type
-    frontier = [(ip, seed_type, 0, "") for ip in args.seeds]
     attempted, queued_keys = set(), set()
     crawled, failed, skip_reason = {}, {}, {}
-    while frontier and len(crawled) < args.max_devices:
-        batch = []
-        for item in frontier:
-            if item[0] not in attempted:
-                attempted.add(item[0])
-                batch.append(item)
-        frontier = []
-        results = []
-        with ThreadPoolExecutor(max_workers=args.workers) as ex:
-            futs = {}
-            for ip, plat, depth, hint in batch:
-                collector.log(f"  -> {hint or ip} ({ip}) [{plat or 'auto'}] depth {depth}")
-                futs[ex.submit(collector.collect, ip, plat, hint)] = (ip, depth)
-            for fut in as_completed(futs):
-                ip, depth = futs[fut]
+    pending = {}
+    done = 0
+    with ThreadPoolExecutor(max_workers=args.workers) as ex:
+        def submit(ip, plat, depth, hint):
+            if ip in attempted or len(crawled) + len(pending) >= args.max_devices:
+                return
+            attempted.add(ip)
+            collector.log(f"  -> {hint or ip} ({ip}) [{plat or 'auto'}] depth {depth}")
+            pending[ex.submit(collector.collect, ip, plat, hint)] = depth
+
+        for ip in args.seeds:
+            submit(ip, seed_type, 0, "")
+        while pending:
+            finished, _ = wait(list(pending), return_when=FIRST_COMPLETED)
+            results = []
+            for fut in finished:
+                depth = pending.pop(fut)
                 meta, raw = fut.result()
                 results.append((meta, raw, depth))
-        for meta, raw, depth in sorted(results, key=lambda r: r[0]["ip"]):
-            dev = build_device(meta, raw)
-            if dev["status"] != "ok":
-                collector.log(f"  !! {dev['name']} ({dev['ip']}): {dev['error']}")
-                failed[dev["key"]] = dev
-                continue
-            if dev["key"] in crawled:
-                crawled[dev["key"]]["ips"].append(dev["ip"])
-                continue
-            crawled[dev["key"]] = dev
-            queued_keys |= dev["aliases"]
-            collector.log(f"  ok {dev['name']} ({dev['ip']}) {dev['model']} - {len(dev['neighbors'])} neighbor entries")
-            for n in dev["neighbors"]:
-                nk = n["remote_key"]
-                if nk in crawled or nk in queued_keys:
+            for meta, raw, depth in sorted(results, key=lambda r: r[0]["ip"]):
+                done += 1
+                prog = f"[{done}/{done + len(pending)}]"
+                dev = build_device(meta, raw)
+                if dev["status"] != "ok":
+                    collector.log(f"  !! {prog} {dev['name']} ({dev['ip']}): {dev['error']}")
+                    failed[dev["key"]] = dev
                     continue
-                if n["kind"] != "switch":
+                if dev["key"] in crawled:
+                    crawled[dev["key"]]["ips"].append(dev["ip"])
                     continue
-                if n["remote_platform"] is not None and n["remote_platform"] not in SUPPORTED:
-                    skip_reason[nk] = "unsupported platform"
-                elif not n["ip"]:
-                    skip_reason[nk] = "no management IP advertised"
-                elif not in_scope(n["ip"], include, exclude):
-                    skip_reason[nk] = f"{n['ip']} outside --include/--exclude scope"
-                elif depth + 1 > args.max_depth:
-                    skip_reason[nk] = "beyond --max-depth"
-                else:
-                    queued_keys.add(nk)
-                    skip_reason.pop(nk, None)
-                    frontier.append((n["ip"], n["remote_platform"], depth + 1, n["remote_display"]))
+                crawled[dev["key"]] = dev
+                queued_keys |= dev["aliases"]
+                collector.log(f"  ok {prog} {dev['name']} ({dev['ip']}) {dev['model']} - "
+                              f"{len(dev['neighbors'])} neighbor entries")
+                for n in dev["neighbors"]:
+                    nk = n["remote_key"]
+                    if nk in crawled or nk in queued_keys:
+                        continue
+                    if n["kind"] != "switch":
+                        continue
+                    if n["remote_platform"] is not None and n["remote_platform"] not in SUPPORTED:
+                        skip_reason[nk] = "unsupported platform"
+                    elif not n["ip"]:
+                        skip_reason[nk] = "no management IP advertised"
+                    elif not in_scope(n["ip"], include, exclude):
+                        skip_reason[nk] = f"{n['ip']} outside --include/--exclude scope"
+                    elif depth + 1 > args.max_depth:
+                        skip_reason[nk] = "beyond --max-depth"
+                    else:
+                        queued_keys.add(nk)
+                        skip_reason.pop(nk, None)
+                        submit(n["ip"], n["remote_platform"], depth + 1, n["remote_display"])
+    crawled = dict(sorted(crawled.items()))
     for k in list(skip_reason):
         if k in crawled or k in failed:
             skip_reason.pop(k)
@@ -1558,6 +1679,10 @@ def build_topology(crawled, failed, skip_reason, seeds_keys, split_vcs=True):
                         vpc_domain=f.get("vpc", {}).get("domain", ""), vcs=d.get("vcs") or {})
         for pe in d["parse_errors"]:
             issue("info", f"Parser problem ({pe}) - raw output saved; send it over to improve parsing", node=k)
+        for ck, ce in d.get("cmd_errors", []):
+            what = "neighbors from this switch are missing, so the crawl may have stopped here" if ck in (
+                "lldp", "cdp", "fdp", "edp") else "data from this command is missing"
+            issue("error", f"{d['name']}: {ce} - {what}", node=k)
         for rb, mk in sorted(owner_rb.get(k, {}).items(), key=lambda kv: int(kv[0])):
             if mk == k:
                 nodes[k].update(fabric=k, rbridge=rb)
@@ -2496,6 +2621,8 @@ def main(argv=None):
     ap.add_argument("--workers", type=int, default=8, help="parallel SSH sessions (default 8)")
     ap.add_argument("--timeout", type=int, default=20, help="SSH connect/auth timeout seconds")
     ap.add_argument("--cmd-timeout", type=int, default=120, help="per-command read timeout seconds")
+    ap.add_argument("--debug", action="store_true",
+                    help="save each SSH session's transcript to debug/<ip>.log (passwords are masked)")
     ap.add_argument("--from-raw", metavar="DIR", help="rebuild the map from a previous run's raw/ folder (no SSH)")
     ap.add_argument("--out", help="output folder (default topomap-YYYYmmdd-HHMM)")
     ap.add_argument("--title", default="Layer 2 Topology")
@@ -2505,6 +2632,9 @@ def main(argv=None):
                     help="initial layout of the HTML map (can be switched in the page)")
     ap.add_argument("--drawio-endpoints", action="store_true", help="include phones/APs/hosts in the draw.io file")
     args = ap.parse_args(argv)
+    if args.workers < 1:
+        ap.error("--workers must be 1 or more")
+    logging.getLogger("paramiko").addHandler(logging.NullHandler())
 
     out_dir = args.out or f"topomap-{dt.datetime.now():%Y%m%d-%H%M}"
     if args.from_raw:
@@ -2550,7 +2680,7 @@ def main(argv=None):
             creds.append((args.alt_username, getpass.getpass(f"Password for {args.alt_username}: "), secret))
         os.makedirs(out_dir, exist_ok=True)
         print(f"Crawling from {', '.join(args.seeds)} -> {out_dir}")
-        collector = Collector(creds, out_dir, args.timeout, args.cmd_timeout)
+        collector = Collector(creds, out_dir, args.timeout, args.cmd_timeout, debug=args.debug)
         crawled, failed, skip = crawl(args, collector)
         failed = {k: v for k, v in failed.items() if k not in crawled}
         seed_keys = {d["key"] for d in crawled.values() if set(d["ips"]) & set(args.seeds)} or \
