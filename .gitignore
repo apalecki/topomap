@@ -6,3 +6,5 @@
 !topomap.py
 !requirements.txt
 !README.md
+!topomaplib/
+!topomaplib/*.py
