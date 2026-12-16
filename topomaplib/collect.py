@@ -100,6 +100,22 @@ class CommandDenied(Exception):
     pass
 
 
+class NoPrompt(Exception):
+    pass
+
+
+def _ssh_state(conn):
+    try:
+        ch = conn.remote_conn
+        tr = ch.get_transport()
+        gone = ch.closed or ch.eof_received or not tr.is_active()
+        ver = (tr.remote_version or "").replace("SSH-2.0-", "")
+        return ("the switch closed the session" if gone else "the session stayed open but silent") + \
+               (f", SSH server {ver}" if ver else "")
+    except Exception:
+        return "session state unknown"
+
+
 # ssh handler
 class Collector:
     def __init__(self, creds, out_dir, timeout=20, cmd_timeout=120, verbose=False, debug=False):
@@ -130,18 +146,39 @@ class Collector:
 
     def _open(self, ip, user, pw, secret, t):
         from netmiko import ConnectHandler
-        conn = ConnectHandler(device_type="terminal_server", host=ip, username=user, password=pw, secret=secret or "",
-                              conn_timeout=t, auth_timeout=t, banner_timeout=t, fast_cli=False, **self._dbg(ip))
         try:
-            if not _settle(conn, self.prompt_wait).strip():
-                raise TimeoutError(f"logged in, but the switch sent no prompt for {int(self.prompt_wait)}s")
-        except Exception:
+            conn = ConnectHandler(device_type="terminal_server", host=ip, username=user, password=pw,
+                                  secret=secret or "", conn_timeout=t, auth_timeout=t, banner_timeout=t,
+                                  fast_cli=False, **self._dbg(ip))
+        except Exception as e:
+            if isinstance(e, (ConnectionError, EOFError)) or "channel closed" in str(e).lower():
+                raise NoPrompt(f"the switch closed the connection during login ({type(e).__name__})") from None
+            raise
+        try:
+            began = time.time()
             try:
-                conn.disconnect()
-            except Exception:
-                pass
+                got = _settle(conn, self.prompt_wait).strip()
+            except OSError:
+                got = ""
+            if not got:
+                raise NoPrompt(f"logged in, but the switch gave no prompt for {round(time.time() - began)}s "
+                               f"({_ssh_state(conn)}) - check 'show who' on it for stuck SSH sessions")
+        except Exception:
+            self._hangup(conn)
             raise
         return conn
+
+    def _hangup(self, conn):
+        try:
+            if type(conn).__name__.startswith("TerminalServer"):
+                conn.write_channel("exit\n")
+                time.sleep(0.3)
+        except Exception:
+            pass
+        try:
+            conn.disconnect()
+        except Exception:
+            pass
 
     def _identify(self, conn):
         text = ""
@@ -166,7 +203,7 @@ class Collector:
             self.save_raw(meta, raw)
             return meta, raw
         timeouts = 0
-        redetected = False
+        redetected = silent = False
         while attempts:
             user, pw, secret = attempts.pop(0)
             conn = None
@@ -174,10 +211,7 @@ class Collector:
             def close():
                 nonlocal conn
                 if conn is not None:
-                    try:
-                        conn.disconnect()
-                    except Exception:
-                        pass
+                    self._hangup(conn)
                     conn = None
 
             try:
@@ -293,6 +327,14 @@ class Collector:
                 raw = {}
                 close()
                 name = type(e).__name__.lower()
+                if isinstance(e, NoPrompt):
+                    if silent:
+                        break
+                    silent = True
+                    self.log(f"  .. {name_hint or ip} ({ip}): logged in but no prompt, one more try in 30s")
+                    time.sleep(30)
+                    attempts.insert(0, (user, pw, secret))
+                    continue
                 if ("timeout" in name or "ssh" in name) and timeouts < 2:
                     timeouts += 1
                     self.log(f"  .. {name_hint or ip} ({ip}): {type(e).__name__}, retry {timeouts}/2 in {10 * timeouts}s")

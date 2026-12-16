@@ -57,12 +57,20 @@ run `show spanning-tree blockedports` falls back to reading blocked ports from `
 Each switch gets **one login**: the same session is used to identify the platform (with
 `show version`, and `show sys-info` only if that is not enough) and then to collect. A switch that
 takes a long time to give a prompt after login is waited for (up to 60 seconds, or 3x `--timeout`),
-then retried twice with a pause. No other probe commands are sent.
+then tried once more after 30 seconds. No other probe commands are sent, and every session is ended
+with `exit` so nothing is left open on the switch.
 
 Some failures are reported for what they are instead of as a timeout:
 
 - *logged in, but this account is not authorized to run 'show version'*: the login works but command
   authorization denies it. Nothing is retried.
+- *logged in, but the switch gave no prompt*: the password was accepted but the switch never opened a
+  CLI. The message says whether the session stayed open but silent or was closed by the switch. This
+  is a condition on the switch (commonly all of its SSH/VTY sessions are in use by idle or stuck
+  sessions, or its AAA server is slow to answer), not something a longer wait fixes. Try
+  `ssh <user>@<switch-ip>` by hand, and check `show who` on the switch from a console or another login.
+- *the switch closed the connection during login*: the same, but the switch dropped the connection
+  before a session was up.
 - *unsupported platform*: for example Arista EOS. When a neighbor's own description already says so,
   the tool does not log into it at all and lists it as not crawled.
 
